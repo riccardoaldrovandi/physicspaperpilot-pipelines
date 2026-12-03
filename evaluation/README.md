@@ -29,7 +29,7 @@ outputs of the four scripts before it.
 | `bertscore_analysis.py` | `bertscore/` | BERTScore precision, recall and F1 with two encoders (roberta-large, deberta-xlarge-mnli), raw and rescaled with the published baseline, also on normalized texts (LaTeX turned into the Unicode the gold uses, Markdown removed); abstentions counted apart; paired differences B − A and retention with bootstrap confidence intervals |
 | `json_checks.py` | `json_checks/` | Level 1: is the JSON well formed (schema, empty fields, repetition, copied schema text). Level 2: are the numbers, references and datasets it cites present in the paper |
 | `json_semantic.py` | `json_semantic/` | Which gold key points are present in the JSON (lexical rule of the benchmark, and BERTScore against each passage), with a control on another paper's key points; where information is lost (summary or reading); stability over seeds; density |
-| `semantic_metrics.py` | `semantic/` | Other semantic metrics. Against the gold answer: BLEURT-20, Sentence-BERT and SimCSE cosine, BERTScore with SciBERT, BARTScore, AlignScore and SummaC-ZS in both directions. Against the paper: AlignScore and SummaC-ZS of each answer, AlignScore of every passage of each B1 JSON. Calibration (gold against itself, answers against another paper's gold), paired differences B − A. Runs in its own environment (`requirements-semantic.txt`) |
+| `semantic_metrics.py` | `semantic/` | Other semantic metrics. Answer against the gold answer: BLEURT-20, Sentence-BERT and SimCSE cosine, BERTScore with SciBERT, BARTScore, and AlignScore / SummaC-ZS in both directions (`align_gold`, `summac_gold`: R = the gold is contained in the answer). Against the paper (faithfulness): AlignScore and SummaC-ZS of each answer (`align_paper`, `summac_paper`) and of every passage of each B1 JSON (`align_json`, `summac_json`). Calibration (gold against itself, answers against another paper's gold), paired differences B − A. Runs in its own environment (`requirements-semantic.txt`); the paper and JSON metrics are heavy, see below |
 | `make_tables.py` | `tables/` | `TABLES.md` and `TABLES_by_question_type.md` (titles and tables only), `--pdf` for PDFs |
 | `review_sheet.py` | `evaluation/human_review/` | `make`: a blind review sheet (Excel) of the A and B answers of one model; `score`: reads the filled sheet back |
 | `review_correlation.py` | `bertscore/` | Spearman correlation between the human review and every automatic metric (including those of `semantic/answers.csv` when present), per answer and paired A − B |
@@ -39,6 +39,21 @@ outputs of the four scripts before it.
 `human_review/revisione_qwen38_nothink_s0.xlsx` is the filled review of Qwen3.8 (nothink, seed 0):
 60 answers, A and B mixed blind. It is used by `review_correlation.py` and to calibrate the BERTScore
 threshold of `json_semantic.py`.
+
+## Heavy semantic metrics on Leonardo
+
+`summac_paper`, `align_json` and `summac_json` compare every sentence of a paper with every
+sentence of an answer or a JSON passage: hours on an A100, days on a laptop GPU. They run as one
+1-GPU job each and only fill the caches; the tables are then made on any machine, where the models
+are not even loaded because every value is cached.
+
+```bash
+bash evaluation/cluster/setup_semantic.sh                    # once, on a login node
+sbatch --export=ALL,METRIC=summac_json,RUNS_DIR=runs/pdf evaluation/cluster/run_semantic.sbatch
+```
+
+Copy `<RUNS_DIR>/semantic/cache_*.jsonl` back next to the other caches and run
+`semantic_metrics.py` with every metric.
 
 ## Energy report
 

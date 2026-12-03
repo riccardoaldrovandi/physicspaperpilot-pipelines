@@ -16,7 +16,16 @@ Against the paper (faithfulness: is the answer, or the JSON, supported by the pa
   summac_paper SummaC-ZS, document = full PDF text (every sentence), summary = the answer
   align_json   AlignScore-large of every passage of each B1 JSON (json_semantic.passages) against the
                paper: mean over passages, and share of passages below 0.5 (unsupported)
+  summac_json  SummaC-ZS of the same passages against the paper: mean, and share below 0 (more
+               contradicted than entailed)
 Abstentions are flagged as in bertscore_analysis.py and kept apart in the summary.
+Naming: *_gold compares the answer with the gold answer (R = the gold is contained in the answer, P =
+the answer is contained in the gold); *_paper and *_json compare the answer or the JSON with the paper
+(faithfulness: is it supported by the paper?).
+
+Models load only when something is not cached yet, so a run with every metric is fast once the caches
+exist. --cache-only fills the caches and writes no table: on a cluster, one job per heavy metric
+(summac_paper, align_json, summac_json), then one run with every metric where the caches are.
 
 Outputs in <runs-dir>/semantic/: answers.csv (one row per answer), summary.csv, paired_deltas.csv
 (B/C - A, same reader and config, 95% bootstrap CI over papers), calibration.csv (per metric: gold
@@ -43,7 +52,8 @@ from common import describe, model_order, read_csv, write_csv  # noqa: E402
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GOLD_METRICS = ["bleurt", "sbert", "simcse", "scibert", "bartscore", "align_gold", "summac_gold"]
 PAPER_METRICS = ["align_paper", "summac_paper"]
-ALL_METRICS = GOLD_METRICS + PAPER_METRICS + ["align_json"]
+JSON_METRICS = ["align_json", "summac_json"]
+ALL_METRICS = GOLD_METRICS + PAPER_METRICS + JSON_METRICS
 COLUMNS = {"bleurt": ["bleurt"], "sbert": ["sbert"], "simcse": ["simcse"],
            "scibert": ["scibert_P", "scibert_R", "scibert_F"], "bartscore": ["bart_P", "bart_R", "bart_F"],
            "align_gold": ["align_gold_P", "align_gold_R"], "summac_gold": ["summac_gold_P", "summac_gold_R"],
@@ -80,6 +90,17 @@ def _free():
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
+
+
+class Lazy:
+    """A scorer built on its first call: nothing is loaded when every value is in the cache."""
+    def __init__(self, factory):
+        self.factory, self.obj = factory, None
+
+    def __call__(self, *args):
+        if self.obj is None:
+            self.obj = self.factory()
+        return self.obj(*args)
 
 
 def bleurt_scorer(batch_size):
@@ -263,21 +284,21 @@ def score_gold(metric, rows, gold, cache, batch_size, extra_pairs=()):
     """Values of metric for each row (answer vs gold) and for extra (candidate, reference) pairs."""
     pairs = [(r["answer"] or ".", gold[r["question_id"]]) for r in rows] + list(extra_pairs)
     if metric in ("align_gold", "summac_gold"):
-        base = align_scorer(batch_size) if metric == "align_gold" else summac_scorer()
+        base = Lazy(lambda: align_scorer(batch_size) if metric == "align_gold" else summac_scorer())
         # P: claim = answer, context = gold; R: claim = gold, context = answer.
         fn = lambda items: [tuple(x) for x in zip(base([r for _, r in items], [c for c, _ in items]),
                                                     base([c for c, _ in items], [r for _, r in items]))]
     else:
-        fn = {"bleurt": lambda: bleurt_scorer(batch_size), "sbert": lambda: embedding_scorer("sbert", batch_size),
-              "simcse": lambda: embedding_scorer("simcse", batch_size), "scibert": lambda: scibert_scorer(batch_size),
-              "bartscore": lambda: bart_scorer(batch_size)}[metric]()
+        fn = Lazy({"bleurt": lambda: bleurt_scorer(batch_size), "sbert": lambda: embedding_scorer("sbert", batch_size),
+                   "simcse": lambda: embedding_scorer("simcse", batch_size), "scibert": lambda: scibert_scorer(batch_size),
+                   "bartscore": lambda: bart_scorer(batch_size)}[metric])
     vals = cache.run(pairs, fn)
     _free()
     return vals[:len(rows)], vals[len(rows):], fn
 
 
 def score_paper(metric, rows, papers, cache, batch_size):
-    fn0 = align_scorer(batch_size) if metric == "align_paper" else summac_scorer()
+    fn0 = Lazy(lambda: align_scorer(batch_size) if metric == "align_paper" else summac_scorer())
     items = [(papers[r["arxiv_id"]], r["answer"] or ".") for r in rows]
     vals = cache.run(items, lambda its: [(v,) for v in fn0([d for d, _ in its], [s for _, s in its])], chunk=32)
     _free()
@@ -333,6 +354,8 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--n-mismatched", type=int, default=300, help="Answer/gold pairs of different papers for calibration")
     ap.add_argument("--limit", type=int, default=None, help="Only the first N answers (tests)")
+    ap.add_argument("--json-limit", type=int, default=None, help="Only the first N B1 JSONs (tests)")
+    ap.add_argument("--cache-only", action="store_true", help="Fill the caches of --metrics, write no table")
     args = ap.parse_args()
     out_dir = args.out_dir or os.path.join(args.runs_dir, "semantic")
     os.makedirs(out_dir, exist_ok=True)
@@ -369,14 +392,17 @@ def main():
         # Check: the gold scores at least as high against itself as a mismatched pair, for every metric.
         ok = all(c["gold_vs_itself"] > c["answers_vs_other_paper_gold"] for c in calib if c["metric"] in names)
         checks.append(f"(a) {metric}: gold vs itself > answer vs another paper's gold -> {'OK' if ok else 'FAIL'}")
-        if metric == "bartscore":
+        if metric == "bartscore" and fn.obj is None:
+            checks.append("(b) bartscore: every value from the cache, batched-vs-single check not redone")
+        elif metric == "bartscore":
             # Check: batched scores equal one-at-a-time scores (padding does not leak into the mean).
+            fn = fn.obj
             sample = rng.sample(rows, min(20, len(rows)))
             single = [fn.loglik([gold[r["question_id"]]], [r["answer"] or "."])[0] for r in sample]
             d = max(abs(s - r["bart_P"]) for s, r in zip(single, sample))
             checks.append(f"(b) bartscore: batched vs single P on {len(sample)} answers, max |diff| {d:.2e} -> {'OK' if d < 1e-3 else 'FAIL'}")
 
-    if any(m in args.metrics for m in PAPER_METRICS + ["align_json"]):
+    if any(m in args.metrics for m in PAPER_METRICS + JSON_METRICS):
         papers = paper_texts(args.pdf_dir, sorted({r["arxiv_id"] for r in rows} | {q["arxiv_id"] for q in questions.values()}))
     for metric in [m for m in args.metrics if m in PAPER_METRICS]:
         print(f"[~] {metric}")
@@ -387,42 +413,52 @@ def main():
         ans = [r[metric] for r in answered]
         calib.append({"metric": metric, "answers_answered": round(statistics.mean(ans), 4), "n_answers": len(ans)})
 
-    write_csv(os.path.join(out_dir, "answers.csv"), [{k: (round(v, 6) if isinstance(v, float) else v) for k, v in r.items()} for r in rows])
-    if cols:
+    if not args.cache_only:
+        write_csv(os.path.join(out_dir, "answers.csv"), [{k: (round(v, 6) if isinstance(v, float) else v) for k, v in r.items()} for r in rows])
+    if cols and not args.cache_only:
         summary, paired = summarise(rows, cols, args.n_boot, args.seed)
         write_csv(os.path.join(out_dir, "summary.csv"), summary)
         write_csv(os.path.join(out_dir, "paired_deltas.csv"), paired)
         write_csv(os.path.join(out_dir, "calibration.csv"), calib)
 
-    if "align_json" in args.metrics:
-        print("[~] align_json")
+    json_metrics = [m for m in args.metrics if m in JSON_METRICS]
+    if json_metrics:
         jsons, passages = load_jsons(args.runs_dir)
-        scorer = None
-        cache = Cache(os.path.join(out_dir, "cache_align_json.jsonl"))
-        per_json = []
-        for model, config, seed, arxiv, parsed in jsons:
-            ps = passages(parsed)
-            if not ps:
-                continue
-            if scorer is None:
-                scorer = align_scorer(args.batch_size)
-            vals = cache.run([(papers[arxiv], t) for _, t in ps],
-                             lambda its: [(v,) for v in scorer([d for d, _ in its], [s for _, s in its])], chunk=64)
-            v = [x[0] for x in vals]
-            per_json.append({"model": model, "config": config, "seed": seed, "arxiv_id": arxiv, "n_passages": len(v),
-                             "align_mean": round(statistics.mean(v), 4),
-                             "unsupported_share": round(sum(1 for x in v if x < 0.5) / len(v), 4)})
-        write_csv(os.path.join(out_dir, "json_faithfulness.csv"), per_json)
-        g = defaultdict(list)
-        for r in per_json:
-            g[(r["model"], r["config"])].append(r)
-        write_csv(os.path.join(out_dir, "json_summary.csv"), [
-            {"model": m, "config": c, "n_jsons": len(rs),
-             "align_mean": round(statistics.mean(statistics.mean(x["align_mean"] for x in rs if x["arxiv_id"] == a)
-                                                 for a in {x["arxiv_id"] for x in rs}), 4),
-             "unsupported_share": round(statistics.mean(statistics.mean(x["unsupported_share"] for x in rs if x["arxiv_id"] == a)
-                                                        for a in {x["arxiv_id"] for x in rs}), 4)}
-            for (m, c), rs in sorted(g.items(), key=lambda kv: (model_order(kv[0][0]), kv[0][1]))])
+        jsons = jsons[:args.json_limit] if args.json_limit else jsons
+        per_json = {}
+        for metric in json_metrics:
+            print(f"[~] {metric}: {len(jsons)} B1 JSON(s)")
+            scorer = Lazy(lambda: align_scorer(args.batch_size) if metric == "align_json" else summac_scorer())
+            cache = Cache(os.path.join(out_dir, f"cache_{metric}.jsonl"))
+            low = 0.5 if metric == "align_json" else 0.0   # AlignScore 0..1; SummaC-ZS -1..1 (below 0: contradicted)
+            for model, config, seed, arxiv, parsed in jsons:
+                ps = passages(parsed)
+                if not ps:
+                    continue
+                vals = cache.run([(papers[arxiv], t) for _, t in ps],
+                                 lambda its: [(v,) for v in scorer([d for d, _ in its], [s for _, s in its])], chunk=64)
+                v = [x[0] for x in vals]
+                row = per_json.setdefault((model, config, seed, arxiv), {"model": model, "config": config, "seed": seed,
+                                                                          "arxiv_id": arxiv, "n_passages": len(v)})
+                row[f"{metric}_mean"] = round(statistics.mean(v), 4)
+                row[f"{metric}_unsupported_share"] = round(sum(1 for x in v if x < low) / len(v), 4)
+            _free()
+        if not args.cache_only:
+            per_json = list(per_json.values())
+            write_csv(os.path.join(out_dir, "json_faithfulness.csv"), per_json)
+            g = defaultdict(list)
+            for r in per_json:
+                g[(r["model"], r["config"])].append(r)
+            summary_rows = []
+            for (m, c), rs in sorted(g.items(), key=lambda kv: (model_order(kv[0][0]), kv[0][1])):
+                item = {"model": m, "config": c, "n_jsons": len(rs)}
+                for metric in json_metrics:
+                    for k in ("mean", "unsupported_share"):
+                        col = f"{metric}_{k}"
+                        item[col] = round(statistics.mean(statistics.mean(x[col] for x in rs if x["arxiv_id"] == a)
+                                                          for a in {x["arxiv_id"] for x in rs}), 4)
+                summary_rows.append(item)
+            write_csv(os.path.join(out_dir, "json_summary.csv"), summary_rows)
 
     # Check: same answers as BERTScore's answers.csv, when it exists (text and abstention flag).
     bs = os.path.join(args.runs_dir, "bertscore", "answers.csv")
@@ -432,8 +468,9 @@ def main():
         diff = [k for k in mine if k not in ref or ref[k]["answer"].strip() != mine[k]["answer"] or int(ref[k]["abstained"]) != mine[k]["abstained"]]
         checks.append(f"(c) answers vs bertscore/answers.csv: {len(mine)} here, {len(ref)} there, {len(diff)} differing -> "
                       f"{'OK' if not diff and len(mine) == len(ref) else 'FAIL'}")
-    with open(os.path.join(out_dir, "verification.txt"), "w", encoding="utf-8") as f:
-        f.write("\n".join(checks) + "\n")
+    if not args.cache_only:
+        with open(os.path.join(out_dir, "verification.txt"), "w", encoding="utf-8") as f:
+            f.write("\n".join(checks) + "\n")
     print("\n".join(checks))
     if any(c.endswith("FAIL") for c in checks):
         raise SystemExit("[!] Verification failed: see verification.txt")
