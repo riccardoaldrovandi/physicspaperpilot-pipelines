@@ -332,6 +332,7 @@ class Cache:
                 for k, v in zip(part, fn([by_key[k] for k in part])):
                     self.data[k] = v
                     f.write(json.dumps([k, v]) + "\n")
+                f.flush()   # Lustre's block size makes the default buffer several MB: a timed-out job would lose it
                 print(f"      {min(i + chunk, len(todo))}/{len(todo)}", end="\r", flush=True)
         if todo:
             print()
