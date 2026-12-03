@@ -1,4 +1,4 @@
-"""BERTScore of the answers, with the corrections needed to read it (short and open answers).
+r"""BERTScore of the answers, with the corrections needed to read it (short and open answers).
 
 1. Per-answer P / R / F1 from the package's evaluate_v3.py (--with-bertscore), once per encoder:
    roberta-large (the package default) and microsoft/deberta-xlarge-mnli.
@@ -9,12 +9,17 @@
 4. Paired differences JSON - PDF (same reader and config, per question, mean over seeds, macro over
    papers) with a 95% bootstrap CI resampling papers; retention = ratio of rescaled means.
 5. Agreement of the two encoders (Spearman per answer).
+6. The same BERTScore on normalized texts (<encoder>_norm_*): LaTeX math turned into the Unicode the
+   gold uses ($\gamma$ -> γ, $e^+$ -> e⁺) and Markdown into plain text, on both sides; same encoder,
+   layer and baseline. Answers without LaTeX or Markdown keep their score (check f). --no-normalized
+   skips it. Needs pylatexenc.
 Outputs in <runs-dir>/bertscore/: answers.csv, summary.csv, paired_deltas.csv, retention_rescaled.csv,
 abstention.csv, encoder_agreement.csv, verification.txt. Needs bert-score and a GPU for speed:
   USE_TF=0 HF_HUB_OFFLINE=1 python evaluation/bertscore_analysis.py --runs-dir runs/pdf
 """
 import argparse
 import glob
+import json
 import os
 import random
 import re
@@ -35,6 +40,75 @@ def is_abstention(text):
     """The whole answer is the abstention marker (an answer that adds content is an answer)."""
     t = re.sub(r"[\s.:;,\-'\"]+", " ", text).strip()
     return t.upper() == MARKER_B or t.lower() == MARKER_A
+
+
+# ---------------------------------------------------------------- normalized text
+# The gold answers write symbols in Unicode ("Photons (γ), positrons (e⁺)", "10⁵×", "χ²"); models
+# often write them in LaTeX ("$\gamma$", "$e^+$") with Markdown around. Both sides are brought to
+# the gold's form before a second BERTScore: LaTeX math -> Unicode, Markdown -> plain text.
+_SUP = str.maketrans("0123456789+-−=()n", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁻⁼⁽⁾ⁿ")
+_MATH = re.compile(r"\$\$(.+?)\$\$|\$(.+?)\$|\\\((.+?)\\\)|\\\[(.+?)\\\]", re.S)
+_BRACED = r"\{(?:[^{}]|\{[^{}]*\})*\}"
+_BARE = re.compile(r"\\[a-zA-Z]+(?:" + _BRACED + r")*(?:[_^](?:" + _BRACED + r"|\w))*")   # LaTeX outside $...$
+_L2T = None
+
+
+def _latex(s):
+    global _L2T
+    if _L2T is None:
+        from pylatexenc.latex2text import LatexNodes2Text
+        _L2T = LatexNodes2Text(math_mode="text")
+    s = re.sub(r"(?<!\\)%", r"\\%", s)          # a bare % starts a comment in LaTeX
+    s = s.replace("'", "′")                       # E'_i: a prime, not an accent
+    s = re.sub(r"\^\{([0-9+\-−=()n]+)\}|\^([0-9+\-−n])", lambda m: (m[1] or m[2]).translate(_SUP), s)
+    s = re.sub(r"_\{([^{}]*)\}", r"_\1", s)       # E_{inc} -> E_inc
+    return _L2T.latex_to_text(s).strip()
+
+
+def normalize_text(text):
+    t = _MATH.sub(lambda m: _latex(next(g for g in m.groups() if g is not None)), text)
+    t = _BARE.sub(lambda m: _latex(m.group(0)), t)
+    t = re.sub(r"\*\*|__", "", t)                                         # bold
+    t = re.sub(r"(?<![\w*])\*([^*\n]+)\*(?![\w*])", r"\1", t)             # italics
+    t = re.sub(r"^\s*(?:[-*•]|\d+[.)])\s+", "", t, flags=re.M)            # list markers
+    t = re.sub(r"^#+\s*", "", t, flags=re.M)                              # headings
+    t = re.sub(r"`([^`]*)`", r"\1", t)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def add_normalized(rows, refs_of, encoders, base, batch_size=8):
+    """<tag>_norm_{P,R,F}[_rs] per row: BERTScore of the normalized answer against the normalized
+    references (best F over references, as evaluate_v3), same encoder, layer and baseline."""
+    from bert_score import BERTScorer
+    cands, refs, owners = [], [], []
+    for i, r in enumerate(rows):
+        for ref in refs_of[r["question_id"]]:
+            cands.append(normalize_text(r["answer"]) or "."); refs.append(normalize_text(ref)); owners.append(i)
+    for enc in encoders:
+        tag = ENCODERS.get(enc, enc) + "_norm"
+        print(f"[~] {enc}: BERTScore of {len(cands)} normalized pair(s)")
+        P, R, F = BERTScorer(model_type=enc, lang="en", batch_size=batch_size).score(cands, refs, batch_size=batch_size)
+        best = {}
+        for j, i in enumerate(owners):
+            if i not in best or float(F[j]) > best[i][2]:
+                best[i] = (float(P[j]), float(R[j]), float(F[j]))
+        b = base[enc][0]
+        for i, vals in best.items():
+            for m, v in zip("PRF", vals):
+                rows[i][f"{tag}_{m}"] = v
+                rows[i][f"{tag}_{m}_rs"] = rescale(v, b[m])
+        _free_gpu()
+    return [ENCODERS.get(e, e) + "_norm" for e in encoders]
+
+
+def _free_gpu():
+    import gc
+    gc.collect()
+    try:
+        import torch
+        torch.cuda.empty_cache()
+    except ImportError:
+        pass
 
 
 def baseline(encoder):
@@ -156,10 +230,10 @@ def label(key):
     return name, config, {"A_direct_pdf": "A", "B_json_same_model": "B", "C_fixed_reader_json": "C"}[cond], QTYPES[qt]
 
 
-def analyse(rows, base, encoders, n_boot, seed):
+def analyse(rows, base, encoders, n_boot, seed, tags=None):
     q_paper = {r["question_id"]: r["arxiv_id"] for r in rows}
     g = groups(rows)
-    tags = [ENCODERS.get(e, e) for e in encoders]
+    tags = tags or [ENCODERS.get(e, e) for e in encoders]
 
     # Per-condition summary: abstention rate, means over all answers and over answered ones.
     summary = []
@@ -301,7 +375,7 @@ def verify(rows, base, bench_dir, encoders, paired, gold, n_sample, seed):
     for (rd, cf, cd, qt, enc, m, sc, scale), p in idx.items():
         if scale != "raw":
             continue
-        b = base[[e for e in encoders if ENCODERS.get(e, e) == enc][0]][0][m]
+        b = base[[e for e in encoders if ENCODERS.get(e, e) == enc.removesuffix("_norm")][0]][0][m]
         q = idx[(rd, cf, cd, qt, enc, m, sc, "rescaled")]
         worst = max(worst, abs(p["delta"] / (1 - b) - q["delta"]))
     good = worst < 0.05   # both sides rounded to 0.01 before the check
@@ -341,14 +415,26 @@ def main():
     ap.add_argument("--n-boot", type=int, default=10000)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--verify-sample", type=int, default=100)
+    ap.add_argument("--no-normalized", action="store_true", help="Skip the BERTScore of the normalized texts")
+    ap.add_argument("--batch-size", type=int, default=8, help="BERTScore batch of the normalized texts (lower it on a small GPU)")
     args = ap.parse_args()
     out_dir = args.out_dir or os.path.join(args.runs_dir, "bertscore")
     os.makedirs(out_dir, exist_ok=True)
 
     rows, base = load_answers(args.runs_dir, args.benchmark_dir, out_dir, args.encoders)
     tags = [ENCODERS.get(e, e) for e in args.encoders]
+    key = read_csv(os.path.join(args.benchmark_dir, "02_private_answer_key", "answer_key_private.csv"))
+    gold = {r["question_id"]: r["gold_answer"] for r in key}
+    refs_of = {}
+    for r in key:
+        try:
+            refs = [str(x) for x in json.loads(r.get("reference_answers_json") or "[]") if str(x).strip()]
+        except json.JSONDecodeError:
+            refs = []
+        refs_of[r["question_id"]] = refs or [r["gold_answer"]]
+    norm_tags = [] if args.no_normalized else add_normalized(rows, refs_of, args.encoders, base, args.batch_size)
     write_csv(os.path.join(out_dir, "answers.csv"), [{k: (round(v, 6) if isinstance(v, float) else v) for k, v in r.items()} for r in rows])
-    summary, paired, retention, abst = analyse(rows, base, args.encoders, args.n_boot, args.seed)
+    summary, paired, retention, abst = analyse(rows, base, args.encoders, args.n_boot, args.seed, tags + norm_tags)
     write_csv(os.path.join(out_dir, "summary.csv"), summary)
     write_csv(os.path.join(out_dir, "paired_deltas.csv"), paired)
     write_csv(os.path.join(out_dir, "retention_rescaled.csv"), retention)
@@ -365,9 +451,18 @@ def main():
                                                                 [r[f"{tags[1]}_{m}"] for r in sub if not r["abstained"]]))})
         write_csv(os.path.join(out_dir, "encoder_agreement.csv"), agree)
 
-    key = read_csv(os.path.join(args.benchmark_dir, "02_private_answer_key", "answer_key_private.csv"))
-    gold = {r["question_id"]: r["gold_answer"] for r in key}
     ok, lines = verify(rows, base, args.runs_dir, args.encoders, paired, gold, args.verify_sample, args.seed)
+    if norm_tags:
+        # (f) where normalization changes neither text, the normalized score equals the original one.
+        same = [r for r in rows if normalize_text(r["answer"]) == r["answer"].strip()
+                and all(normalize_text(x) == x.strip() for x in refs_of[r["question_id"]])]
+        for t in tags:
+            d = max((abs(r[f"{t}_norm_F"] - r[f"{t}_F"]) for r in same), default=0.0)
+            good = d < 1e-4
+            ok &= good
+            lines.append(f"(f) {t}: {len(same)} answers unchanged by normalization, normalized vs original F1 max |diff| {d:.2e} -> {'OK' if good else 'FAIL'}")
+        changed = sum(1 for r in rows if normalize_text(r["answer"]) != " ".join(r["answer"].split()))
+        lines.append(f"(g) normalization changes {changed} of {len(rows)} answers (LaTeX or Markdown)")
     with open(os.path.join(out_dir, "verification.txt"), "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
     print("\n".join(lines))

@@ -30,7 +30,8 @@ from common import read_csv, write_csv  # noqa: E402
 
 ORDINAL = {"corretta": 2, "parziale": 1, "sbagliata": 0, "astensione": 0}
 COND = {"A": "A_direct_pdf", "B2": "B_json_same_model"}
-METRICS = ["kp_auto", "token_f1"] + [f"{e}_{m}{s}" for e in ("roberta", "deberta") for m in "FRP" for s in ("", "_rs")]
+METRICS = ["kp_auto", "token_f1"] + [f"{e}_{m}{s}" for e in ("roberta", "deberta", "roberta_norm", "deberta_norm")
+                                      for m in "FRP" for s in ("", "_rs")]
 
 
 def load(xlsx, answers_csv):
@@ -57,13 +58,30 @@ def load(xlsx, answers_csv):
         b = bert[(COND[k[2]], r[1])]
         if b["answer"].strip() != (r[10] or "").strip():
             raise SystemExit(f"Row {r[0]}: answer text differs from {answers_csv}")
-        row = {"riga": r[0], "question_id": r[1], "question_type": r[3], "condition": k[2],
+        row = {"riga": r[0], "question_id": r[1], "question_type": r[3], "condition": k[2], "answer": (r[10] or "").strip(),
                "judgement": judgement, "human_ord": ORDINAL[judgement], "abstained": int(judgement == "astensione"),
                "human_kp": len(covered) / int(k[5]), "kp_auto": float(k[3]), "token_f1": float(k[4])}
         for mname in METRICS[2:]:
-            row[mname] = float(b[mname])
+            if b.get(mname, "") != "":   # the _norm columns exist only in a bertscore_analysis.py run that made them
+                row[mname] = float(b[mname])
         rows.append(row)
     return rows, (reader, config, seed)
+
+
+def add_semantic(rows, semantic_csv, reader, config, seed):
+    """Adds the metric columns of semantic_metrics.py (answers.csv) to the judged rows; returns their names."""
+    sem = {(r["condition"], r["question_id"]): r for r in read_csv(semantic_csv)
+           if r["reader"] == reader and r["config"] == config and r["seed"] == seed
+           and r["condition"] in COND.values() and r["summarizer"] in ("", reader)}
+    skip = {"condition", "reader", "summarizer", "config", "seed", "question_id", "arxiv_id", "question_type", "abstained", "answer"}
+    names = [c for c in next(iter(sem.values())) if c not in skip]
+    for row in rows:
+        s = sem[(COND[row["condition"]], row["question_id"])]
+        if s["answer"].strip() != row["answer"]:
+            raise SystemExit(f"Row {row['riga']}: answer text differs from {semantic_csv}")
+        for c in names:
+            row[c] = float(s[c])
+    return names
 
 
 def rho(x, y):
@@ -89,11 +107,13 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("xlsx")
     ap.add_argument("--answers", default="runs/pdf/bertscore/answers.csv")
+    ap.add_argument("--semantic", default="runs/pdf/semantic/answers.csv", help="semantic_metrics.py output, used if present")
     ap.add_argument("--out-dir", default="runs/pdf/bertscore")
     ap.add_argument("--n-boot", type=int, default=10000)
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
     rows, (reader, config, seed) = load(args.xlsx, args.answers)
+    metrics = [m for m in METRICS if m in rows[0]] + (add_semantic(rows, args.semantic, reader, config, seed) if os.path.exists(args.semantic) else [])
     print(f"[~] {len(rows)} judged answers ({reader} {config} s{seed}), "
           f"{sum(r['abstained'] for r in rows)} abstentions, {len({r['question_id'] for r in rows})} questions")
 
@@ -104,7 +124,7 @@ def main():
             clusters = {}
             for r in sub:
                 clusters.setdefault(r["question_id"], []).append(r)
-            for mname in METRICS:
+            for mname in metrics:
                 stat = lambda s: rho([r[target] for r in s], [r[mname] for r in s])
                 lo, hi = boot_ci(clusters, stat, args.n_boot, args.seed)
                 out.append({"analysis": "per_answer", "target": target, "scope": scope, "metric": mname,
@@ -116,7 +136,7 @@ def main():
         by_q.setdefault(r["question_id"], {})[r["condition"]] = r
     pairs = [(q, d["A"], d["B2"]) for q, d in sorted(by_q.items()) if "A" in d and "B2" in d]
     for target in ("human_ord", "human_kp"):
-        for mname in METRICS:
+        for mname in metrics:
             diffs = [(a[target] - b[target], a[mname] - b[mname]) for _, a, b in pairs]
             stat = lambda s: rho([h for h, _ in s], [m for _, m in s])
             lo, hi = boot_ci({i: [d] for i, d in enumerate(diffs)}, stat, args.n_boot, args.seed)

@@ -99,7 +99,7 @@ def main():
     def image_check():
         a, _ = ask([{"role": "user", "content": [llm.image_part(images[0]), {"type": "text", "text":
                     "This is a page of a physics paper. Name one figure, table or axis label you can read on it."}]}], 2048)
-        return len(a.strip()) > 10, a.strip()[:200]
+        return any(w in a.lower() for w in ("fig", "table", "tab.", "axis")), a.strip()[:200]
 
     def json_check():
         schema = {"type": "object", "properties": {"city": {"type": "string"}, "country": {"type": "string"}},

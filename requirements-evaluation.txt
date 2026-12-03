@@ -1,5 +1,6 @@
 # Evaluation, on any machine (a GPU makes BERTScore much faster).
 bert-score
+pylatexenc
 torch
 transformers
 scipy

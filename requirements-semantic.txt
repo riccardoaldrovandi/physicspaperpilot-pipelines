@@ -1,0 +1,27 @@
+# evaluation/semantic_metrics.py, in its own environment: AlignScore pins torch<2, numpy<2 and
+# pytorch_lightning<2, which would break the main one. Tested with Python 3.11:
+#   conda create -n ppp_metrics python=3.11
+#   pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cu121
+#   pip install -r requirements-semantic.txt
+#   pip install --no-deps alignscore summac==0.0.4 git+https://github.com/lucadiliello/bleurt-pytorch.git
+#   python -m spacy download en_core_web_sm
+#   mkdir -p ~/.cache/alignscore && wget -O ~/.cache/alignscore/AlignScore-large.ckpt \
+#       https://huggingface.co/yzha/AlignScore/resolve/main/AlignScore-large.ckpt
+transformers==4.49.0
+numpy<2
+huggingface-hub<=0.28
+sentence-transformers==3.4.1
+bert-score==0.3.13
+pytorch_lightning==1.9.5
+spacy>=3.4,<4
+nltk
+sentencepiece
+protobuf>=6   # sentencepiece 0.2.3 needs a recent runtime (SummaC tokenizer)
+jsonlines
+tqdm
+scikit-learn
+datasets<3
+scipy
+openpyxl
+pymupdf==1.28.2
+setuptools<81

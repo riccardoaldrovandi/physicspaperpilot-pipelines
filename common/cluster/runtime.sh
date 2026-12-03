@@ -62,7 +62,7 @@ print('[+] CUDA works on all GPUs')
 wait_for_server() {
     local steps=$(( ${1:-900} / 5 ))
     for i in $(seq 1 "$steps"); do
-        if curl -s "http://localhost:$PORT/v1/models" > /dev/null 2>&1; then
+        if curl -sf --max-time 10 "http://localhost:$PORT/v1/models" > /dev/null 2>&1; then
             echo "[+] Server ready after $((i * 5))s."
             return 0
         fi
