@@ -11,13 +11,26 @@ Against the gold answer (short and open answers, every run of --runs-dir):
   align_gold AlignScore-large: R = the gold is supported by the answer, P = the answer is supported
              by the gold (0-1)
   summac_gold SummaC-ZS (vitc NLI, -1..1), same two directions as align_gold
+  kpc        key-point correctness (AlignScore-large 3-way NLI head): kpc_cov = share of the gold's key
+             points stated by the answer, kpc_contra = strongest contradiction between answer and gold
+             (negations, wrong values; lower is better), kpc = kpc_cov * (1 - kpc_contra). Length and
+             wording do not count, only what is said
+  idf_bertscore BERTScore roberta-large with IDF weights from the sentences of the papers (rare,
+             technical words weigh more than discourse); not rescaled. Its cache assumes the same papers
 Against the paper (faithfulness: is the answer, or the JSON, supported by the paper's text?):
   align_paper  AlignScore-large, context = full PDF text, claim = the answer
-  summac_paper SummaC-ZS, document = full PDF text (every sentence), summary = the answer
+  summac_paper SummaC-ZS terms, document = full PDF text (every sentence), summary = the answer:
+               summac_paper_ent (main: mean over the answer's sentences of the max P(entail) over the
+               paper's sentences), summac_paper_con (same with P(contradict)), summac_paper_zs = ent - con
+               (SummaC-ZS proper: on a whole paper the max contradiction is high by chance)
   align_json   AlignScore-large of every passage of each B1 JSON (json_semantic.passages) against the
                paper: mean over passages, and share of passages below 0.5 (unsupported)
-  summac_json  SummaC-ZS of the same passages against the paper: mean, and share below 0 (more
-               contradicted than entailed)
+  summac_json  summac_json_ent/_con/_zs of the same passages against the paper: means, and share of
+               passages with ent below 0.5
+References of the paper/JSON metrics (calibration_paper.csv, by question type): the gold answer against
+its own paper (what a correct answer reaches: long contexts favour AlignScore/SummaC, which keep the
+best-matching passage) and --n-other-paper answers, or B1 passages, against another paper (what an
+unrelated text gets). Read the answers between the two.
 Abstentions are flagged as in bertscore_analysis.py and kept apart in the summary.
 Naming: *_gold compares the answer with the gold answer (R = the gold is contained in the answer, P =
 the answer is contained in the gold); *_paper and *_json compare the answer or the JSON with the paper
@@ -29,8 +42,8 @@ exist. --cache-only fills the caches and writes no table: on a cluster, one job 
 
 Outputs in <runs-dir>/semantic/: answers.csv (one row per answer), summary.csv, paired_deltas.csv
 (B/C - A, same reader and config, 95% bootstrap CI over papers), calibration.csv (per metric: gold
-against itself, answers, answers against the gold of another paper), json_faithfulness.csv and
-json_summary.csv, verification.txt; cache_<metric>.jsonl makes reruns fast.
+against itself, answers, answers against the gold of another paper), calibration_paper.csv,
+json_faithfulness.csv and json_summary.csv, verification.txt; cache_<metric>.jsonl makes reruns fast.
 Runs in its own environment (AlignScore pins old libraries; see requirements-semantic.txt):
   USE_TF=0 ~/miniconda3/envs/ppp_metrics/bin/python evaluation/semantic_metrics.py --runs-dir runs/pdf
 """
@@ -46,18 +59,21 @@ import sys
 from collections import defaultdict
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from bertscore_analysis import QTYPES, bootstrap, comparisons, groups, is_abstention, label, paper_macro, per_question  # noqa: E402
+from bertscore_analysis import QTYPES, bootstrap, comparisons, groups, is_abstention, label, normalize_text, paper_macro, per_question  # noqa: E402
 from common import describe, model_order, read_csv, write_csv  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-GOLD_METRICS = ["bleurt", "sbert", "simcse", "scibert", "bartscore", "align_gold", "summac_gold"]
+GOLD_METRICS = ["bleurt", "sbert", "simcse", "scibert", "bartscore", "align_gold", "summac_gold", "kpc", "idf_bertscore"]
 PAPER_METRICS = ["align_paper", "summac_paper"]
 JSON_METRICS = ["align_json", "summac_json"]
 ALL_METRICS = GOLD_METRICS + PAPER_METRICS + JSON_METRICS
 COLUMNS = {"bleurt": ["bleurt"], "sbert": ["sbert"], "simcse": ["simcse"],
            "scibert": ["scibert_P", "scibert_R", "scibert_F"], "bartscore": ["bart_P", "bart_R", "bart_F"],
            "align_gold": ["align_gold_P", "align_gold_R"], "summac_gold": ["summac_gold_P", "summac_gold_R"],
-           "align_paper": ["align_paper"], "summac_paper": ["summac_paper"]}
+           "kpc": ["kpc_cov", "kpc_contra", "kpc"], "idf_bertscore": ["idf_P", "idf_R", "idf_F"],
+           "align_paper": ["align_paper"], "summac_paper": ["summac_paper_ent", "summac_paper_con", "summac_paper_zs"],
+           "align_json": ["align_json"], "summac_json": ["summac_json_ent", "summac_json_con", "summac_json_zs"]}
+LOWER_IS_BETTER = {"kpc_contra", "summac_paper_con", "summac_json_con"}
 ALIGN_CKPT = os.environ.get("ALIGNSCORE_CKPT", os.path.expanduser("~/.cache/alignscore/AlignScore-large.ckpt"))
 
 
@@ -156,6 +172,59 @@ def scibert_scorer(batch_size):
     return fn
 
 
+def idf_bertscore_scorer(batch_size, idf_sents):
+    """BERTScore (roberta-large, layer 17 as bert_score's default) with IDF weights from the sentences of the
+    papers: words frequent in the papers (function words, discourse) weigh little, rare terms a lot. No
+    rescaling (the published baselines are without IDF). Both texts LaTeX/markdown-normalized."""
+    from bert_score import BERTScorer
+    s = BERTScorer(model_type="roberta-large", lang="en", idf=True, idf_sents=idf_sents, batch_size=batch_size)
+
+    def fn(pairs):
+        c, r = zip(*pairs)
+        P, R, F = s.score([normalize_text(x) for x in c], [normalize_text(x) for x in r], batch_size=batch_size)
+        return [(float(p), float(q), float(f)) for p, q, f in zip(P, R, F)]
+    return fn
+
+
+def kpc_scorer(batch_size, kps_of):
+    """Key-point correctness with the 3-way NLI head of AlignScore-large (probabilities [aligned, neutral,
+    contradiction]; order checked on negated sentences). For an answer and the gold of its question:
+      kpc_cov    mean over the gold's key points of P(aligned | premise = answer): how much of the gold's
+                 content the answer states, whatever the wording and however long the answer is
+      kpc_contra max of P(contradiction) over the answer's sentences against the gold answer and over the
+                 key points against the answer: a negation or a wrong value counts once, extra correct or
+                 neutral sentences do not count
+      kpc        kpc_cov * (1 - kpc_contra)
+    Negations and wrong entities get P(contradiction) ~1, but on these answers the head also gives high
+    values to statements that are only different or more specific than the gold (checked on examples):
+    read kpc_contra and kpc against the human review. Texts LaTeX/markdown-normalized; answers fit the 512 tokens of the model (sentences from nltk)."""
+    from alignscore import AlignScore
+    from nltk.tokenize import sent_tokenize
+    if not os.path.exists(ALIGN_CKPT):
+        raise SystemExit(f"AlignScore checkpoint missing: {ALIGN_CKPT} (see requirements-semantic.txt)")
+    model = AlignScore(model="roberta-large", batch_size=batch_size, device=_device(), ckpt_path=ALIGN_CKPT,
+                       evaluation_mode="nli_sp", verbose=False).model
+
+    def fn(pairs):
+        prem, hyp, spans = [], [], []
+        for cand, ref in pairs:
+            ans, g = normalize_text(cand) or ".", normalize_text(ref)
+            kps = [normalize_text(k) for k in kps_of[ref]]
+            sents = sent_tokenize(ans) or [ans]
+            spans.append((len(prem), len(kps), len(sents)))
+            prem += [ans] * len(kps) + [g] * len(sents)
+            hyp += kps + sents
+        tri = model.inference(prem, hyp)[2].tolist()
+        out = []
+        for start, nk, ns in spans:
+            kp, se = tri[start:start + nk], tri[start + nk:start + nk + ns]
+            cov = statistics.mean(t[0] for t in kp)
+            contra = max(t[2] for t in kp + se)
+            out.append((cov, contra, cov * (1 - contra)))
+        return out
+    return fn
+
+
 def bart_scorer(batch_size):
     """BARTScore as in the authors' BARTScorer: mean log-likelihood of the target tokens."""
     import torch
@@ -202,6 +271,40 @@ def summac_scorer():
     s = SummaCZS(model_name="vitc", granularity="sentence", op1="max", op2="mean", use_ent=True, use_con=True,
                  imager_load_cache=False, use_cache=False, max_doc_sents=100000, device=_device())
     return lambda docs, summaries: [float(v) for v in s.score(docs, summaries)["scores"]]
+
+
+def summac_entcon_scorer():
+    """SummaC-ZS against a whole paper, its two terms kept apart: ent = mean over the summary's sentences
+    of the max over the paper's sentences of P(entail), con = the same with P(contradict), zs = ent - con
+    (= SummaCZS.score with the settings of summac_scorer). Against several hundred sentences the max of
+    P(contradict) is high by chance (the gold answer scores zs < 0 against its own paper): ent is the
+    main value, con and zs are kept for comparison."""
+    from summac.model_summac import SummaCZS
+    s = SummaCZS(model_name="vitc", granularity="sentence", op1="max", op2="mean", use_ent=True, use_con=True,
+                 imager_load_cache=False, use_cache=False, max_doc_sents=100000, device=_device())
+
+    def fn(docs, summaries):
+        out = []
+        for im in s.imager.build_images(docs, summaries):
+            ent, con = float(im[0].max(axis=0).mean()), float(im[1].max(axis=0).mean())
+            out.append((ent, con, ent - con))
+        return out
+    return fn
+
+
+def paper_scorer(metric, batch_size):
+    """fn(items of (paper text, claim)) -> tuples in COLUMNS[metric] order; the model loads on first use."""
+    if metric.startswith("align"):
+        base = Lazy(lambda: align_scorer(batch_size))
+        return lambda its: [(v,) for v in base([d for d, _ in its], [c for _, c in its])]
+    base = Lazy(summac_entcon_scorer)
+    return lambda its: base([d for d, _ in its], [c for _, c in its])
+
+
+def cache_path(out_dir, metric):
+    """SummaC paper/JSON caches hold (ent, con, zs): a new name, so that caches of the earlier zs-only
+    version are never mixed in."""
+    return os.path.join(out_dir, f"cache_{metric}{'_entcon' if metric in ('summac_paper', 'summac_json') else ''}.jsonl")
 
 
 # ---------------------------------------------------------------- cache
@@ -280,8 +383,9 @@ def load_jsons(runs_dir):
 
 
 # ---------------------------------------------------------------- scoring
-def score_gold(metric, rows, gold, cache, batch_size, extra_pairs=()):
-    """Values of metric for each row (answer vs gold) and for extra (candidate, reference) pairs."""
+def score_gold(metric, rows, gold, cache, batch_size, extra_pairs=(), kps_of=None, idf_sents=None):
+    """Values of metric for each row (answer vs gold) and for extra (candidate, reference) pairs.
+    kps_of: gold text -> key points (kpc); idf_sents: sentences of the papers (idf_bertscore)."""
     pairs = [(r["answer"] or ".", gold[r["question_id"]]) for r in rows] + list(extra_pairs)
     if metric in ("align_gold", "summac_gold"):
         base = Lazy(lambda: align_scorer(batch_size) if metric == "align_gold" else summac_scorer())
@@ -291,18 +395,50 @@ def score_gold(metric, rows, gold, cache, batch_size, extra_pairs=()):
     else:
         fn = Lazy({"bleurt": lambda: bleurt_scorer(batch_size), "sbert": lambda: embedding_scorer("sbert", batch_size),
                    "simcse": lambda: embedding_scorer("simcse", batch_size), "scibert": lambda: scibert_scorer(batch_size),
-                   "bartscore": lambda: bart_scorer(batch_size)}[metric])
+                   "bartscore": lambda: bart_scorer(batch_size), "kpc": lambda: kpc_scorer(batch_size, kps_of),
+                   "idf_bertscore": lambda: idf_bertscore_scorer(batch_size, idf_sents())}[metric])
     vals = cache.run(pairs, fn)
     _free()
     return vals[:len(rows)], vals[len(rows):], fn
 
 
-def score_paper(metric, rows, papers, cache, batch_size):
-    fn0 = Lazy(lambda: align_scorer(batch_size) if metric == "align_paper" else summac_scorer())
-    items = [(papers[r["arxiv_id"]], r["answer"] or ".") for r in rows]
-    vals = cache.run(items, lambda its: [(v,) for v in fn0([d for d, _ in its], [s for _, s in its])], chunk=32)
+def score_paper(metric, rows, papers, cache, batch_size, extra_items=()):
+    """Values (tuples, COLUMNS order) of metric for each row (answer vs its paper) and for extra
+    (paper text, claim) items."""
+    items = [(papers[r["arxiv_id"]], r["answer"] or ".") for r in rows] + list(extra_items)
+    vals = cache.run(items, paper_scorer(metric, batch_size), chunk=32)
     _free()
-    return vals
+    return vals[:len(rows)], vals[len(rows):]
+
+
+def paper_controls(rows, gold, papers, n, seed):
+    """Reference items of the paper metrics, by question type: the gold answer against its own paper
+    (what a correct answer can reach) and answers against another paper (what an unrelated text gets).
+    Own random generator, so that every run (cluster or PC, any --metrics) draws the same pairs."""
+    rng = random.Random(seed)
+    golds = sorted({(r["question_id"], r["arxiv_id"], r["question_type"]) for r in rows})
+    ceiling = [(t, (papers[a], gold[q])) for q, a, t in golds]
+    answered = [r for r in rows if not r["abstained"]]
+    others = sorted(papers)
+    floor = [(r["question_type"], (papers[rng.choice([a for a in others if a != r["arxiv_id"]])], r["answer"]))
+             for r in rng.sample(answered, min(n, len(answered)))]
+    return ceiling, floor
+
+
+def control_rows(metric, kind, own, ceiling, floor, ceil_vals, floor_vals):
+    """Calibration rows of a paper metric, overall and by kind (question type, or "json passage").
+    own: [(kind, value)]; ceiling, floor: [(kind, item)] with their values in ceil_vals, floor_vals."""
+    ceiling = [(kk, v) for (kk, _), v in zip(ceiling, ceil_vals)]
+    floor = [(kk, v) for (kk, _), v in zip(floor, floor_vals)]
+    out = []
+    for k in [None] + sorted({k for k, _ in own}):
+        pick = lambda pairs: [v for kk, v in pairs if k is None or kk == k]
+        o, c, f = pick(own), pick(ceiling), pick(floor)
+        out.append({"metric": metric, "subset": k or "all", "gold_vs_paper": round(statistics.mean(c), 4) if c else "",
+                    f"{kind}_vs_paper": round(statistics.mean(o), 4),
+                    f"{kind}_vs_other_paper": round(statistics.mean(f), 4) if f else "",
+                    "n_gold": len(c), f"n_{kind}": len(o), "n_other_paper": len(f)})
+    return out
 
 
 # ---------------------------------------------------------------- analysis
@@ -353,6 +489,8 @@ def main():
     ap.add_argument("--n-boot", type=int, default=10000)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--n-mismatched", type=int, default=300, help="Answer/gold pairs of different papers for calibration")
+    ap.add_argument("--n-other-paper", type=int, default=100,
+                    help="Answers (and B1 passages) scored against another paper, as the floor of the paper metrics")
     ap.add_argument("--limit", type=int, default=None, help="Only the first N answers (tests)")
     ap.add_argument("--json-limit", type=int, default=None, help="Only the first N B1 JSONs (tests)")
     ap.add_argument("--cache-only", action="store_true", help="Fill the caches of --metrics, write no table")
@@ -373,11 +511,21 @@ def main():
     golds = sorted({r["question_id"] for r in rows})
     identity = [(gold[q], gold[q]) for q in golds]
 
+    key = read_csv(os.path.join(args.benchmark_dir, "02_private_answer_key", "answer_key_private.csv"))
+    key = [r for r in key if r["question_type"] in QTYPES]
+    kps_of = {r["gold_answer"]: json.loads(r["key_points"]) for r in key}
+    assert len(kps_of) == len(key), "two short/open questions with the same gold answer: key points ambiguous"
+
+    def idf_sents():
+        from nltk.tokenize import sent_tokenize
+        texts = paper_texts(args.pdf_dir, sorted({q["arxiv_id"] for q in questions.values()}))
+        return [x for t in texts.values() for x in sent_tokenize(t)]
+
     calib, checks, cols = [], [], []
     for metric in [m for m in args.metrics if m in GOLD_METRICS]:
         print(f"[~] {metric}")
         cache = Cache(os.path.join(out_dir, f"cache_{metric}.jsonl"))
-        vals, extra, fn = score_gold(metric, rows, gold, cache, args.batch_size, mism + identity)
+        vals, extra, fn = score_gold(metric, rows, gold, cache, args.batch_size, mism + identity, kps_of, idf_sents)
         names = COLUMNS[metric]
         for r, v in zip(rows, vals):
             r.update(dict(zip(names, v)))
@@ -389,8 +537,9 @@ def main():
                           "answers_answered": round(statistics.mean(ans), 4),
                           "answers_vs_other_paper_gold": round(statistics.mean(v[j] for v in ev_mism), 4),
                           "n_answers": len(ans), "n_mismatched": len(mism)})
-        # Check: the gold scores at least as high against itself as a mismatched pair, for every metric.
-        ok = all(c["gold_vs_itself"] > c["answers_vs_other_paper_gold"] for c in calib if c["metric"] in names)
+        # Check: the gold scores better against itself than a mismatched pair, for every metric.
+        ok = all((c["gold_vs_itself"] < c["answers_vs_other_paper_gold"]) if c["metric"] in LOWER_IS_BETTER
+                 else (c["gold_vs_itself"] > c["answers_vs_other_paper_gold"]) for c in calib if c["metric"] in names)
         checks.append(f"(a) {metric}: gold vs itself > answer vs another paper's gold -> {'OK' if ok else 'FAIL'}")
         if metric == "bartscore" and fn.obj is None:
             checks.append("(b) bartscore: every value from the cache, batched-vs-single check not redone")
@@ -404,14 +553,27 @@ def main():
 
     if any(m in args.metrics for m in PAPER_METRICS + JSON_METRICS):
         papers = paper_texts(args.pdf_dir, sorted({r["arxiv_id"] for r in rows} | {q["arxiv_id"] for q in questions.values()}))
-    for metric in [m for m in args.metrics if m in PAPER_METRICS]:
-        print(f"[~] {metric}")
-        vals = score_paper(metric, rows, papers, Cache(os.path.join(out_dir, f"cache_{metric}.jsonl")), args.batch_size)
+    paper_metrics = [m for m in args.metrics if m in PAPER_METRICS]
+    if any(m in args.metrics for m in PAPER_METRICS + JSON_METRICS):
+        ceiling, floor = paper_controls(rows, gold, papers, args.n_other_paper, args.seed)
+    paper_calib = []
+    for metric in paper_metrics:
+        print(f"[~] {metric} (+ {len(ceiling)} gold answers and {len(floor)} answers against another paper)")
+        vals, extra = score_paper(metric, rows, papers, Cache(cache_path(out_dir, metric)),
+                                  args.batch_size, [it for _, it in ceiling + floor])
+        names = COLUMNS[metric]
         for r, v in zip(rows, vals):
-            r[metric] = v[0]
-        cols.append(metric)
-        ans = [r[metric] for r in answered]
-        calib.append({"metric": metric, "answers_answered": round(statistics.mean(ans), 4), "n_answers": len(ans)})
+            r.update(dict(zip(names, v)))
+        cols += names
+        for j, col in enumerate(names):
+            own = [(r["question_type"], r[col]) for r in answered]
+            rs = control_rows(col, "answers", own, ceiling, floor, [v[j] for v in extra[:len(ceiling)]],
+                              [v[j] for v in extra[len(ceiling):]])
+            paper_calib += rs
+            if j == 0:   # Check, on the main value: the gold is better supported by its paper than an answer by another paper.
+                ok = rs[0]["answers_vs_other_paper"] == "" or rs[0]["gold_vs_paper"] > rs[0]["answers_vs_other_paper"]
+                checks.append(f"(d) {col}: gold vs its paper {rs[0]['gold_vs_paper']} > answer vs another paper "
+                              f"{rs[0]['answers_vs_other_paper']} -> {'OK' if ok else 'FAIL'}")
 
     if not args.cache_only:
         write_csv(os.path.join(out_dir, "answers.csv"), [{k: (round(v, 6) if isinstance(v, float) else v) for k, v in r.items()} for r in rows])
@@ -425,24 +587,40 @@ def main():
     if json_metrics:
         jsons, passages = load_jsons(args.runs_dir)
         jsons = jsons[:args.json_limit] if args.json_limit else jsons
+        # Control: passages scored against another paper (own generator, same pairs on every run).
+        rng_j = random.Random(args.seed + 1)
+        all_ps = [(arxiv, t) for _, _, _, arxiv, parsed in jsons for _, t in passages(parsed)]
+        json_floor = [("json passage", (papers[rng_j.choice([a for a in sorted(papers) if a != arxiv])], t))
+                      for arxiv, t in rng_j.sample(all_ps, min(args.n_other_paper, len(all_ps)))]
         per_json = {}
         for metric in json_metrics:
-            print(f"[~] {metric}: {len(jsons)} B1 JSON(s)")
-            scorer = Lazy(lambda: align_scorer(args.batch_size) if metric == "align_json" else summac_scorer())
-            cache = Cache(os.path.join(out_dir, f"cache_{metric}.jsonl"))
-            low = 0.5 if metric == "align_json" else 0.0   # AlignScore 0..1; SummaC-ZS -1..1 (below 0: contradicted)
+            print(f"[~] {metric}: {len(jsons)} B1 JSON(s) (+ {len(ceiling)} gold answers and {len(json_floor)} "
+                  "passages against another paper)")
+            score, cache, names = paper_scorer(metric, args.batch_size), Cache(cache_path(out_dir, metric)), COLUMNS[metric]
+            # Unsupported passage: main value below 0.5 (AlignScore P(aligned), SummaC max P(entail)).
+            own = []
             for model, config, seed, arxiv, parsed in jsons:
                 ps = passages(parsed)
                 if not ps:
                     continue
-                vals = cache.run([(papers[arxiv], t) for _, t in ps],
-                                 lambda its: [(v,) for v in scorer([d for d, _ in its], [s for _, s in its])], chunk=64)
-                v = [x[0] for x in vals]
+                vals = cache.run([(papers[arxiv], t) for _, t in ps], score, chunk=64)
+                own += vals
                 row = per_json.setdefault((model, config, seed, arxiv), {"model": model, "config": config, "seed": seed,
-                                                                          "arxiv_id": arxiv, "n_passages": len(v)})
-                row[f"{metric}_mean"] = round(statistics.mean(v), 4)
-                row[f"{metric}_unsupported_share"] = round(sum(1 for x in v if x < low) / len(v), 4)
+                                                                          "arxiv_id": arxiv, "n_passages": len(vals)})
+                for j, col in enumerate(names):
+                    row[f"{col}_mean"] = round(statistics.mean(v[j] for v in vals), 4)
+                row[f"{names[0]}_unsupported_share"] = round(sum(1 for v in vals if v[0] < 0.5) / len(vals), 4)
+            extra = cache.run([it for _, it in ceiling + json_floor], score, chunk=32)
             _free()
+            for j, col in enumerate(names):
+                rs = control_rows(col, "passages", [("json passage", v[j]) for v in own],
+                                  [("json passage", it) for _, it in ceiling], json_floor,
+                                  [v[j] for v in extra[:len(ceiling)]], [v[j] for v in extra[len(ceiling):]])
+                paper_calib += rs[1:]   # one subset only: "all" repeats it
+                if j == 0:
+                    ok = rs[0]["passages_vs_other_paper"] == "" or rs[0]["gold_vs_paper"] > rs[0]["passages_vs_other_paper"]
+                    checks.append(f"(e) {col}: gold vs its paper {rs[0]['gold_vs_paper']} > passage vs another paper "
+                                  f"{rs[0]['passages_vs_other_paper']} -> {'OK' if ok else 'FAIL'}")
         if not args.cache_only:
             per_json = list(per_json.values())
             write_csv(os.path.join(out_dir, "json_faithfulness.csv"), per_json)
@@ -452,13 +630,14 @@ def main():
             summary_rows = []
             for (m, c), rs in sorted(g.items(), key=lambda kv: (model_order(kv[0][0]), kv[0][1])):
                 item = {"model": m, "config": c, "n_jsons": len(rs)}
-                for metric in json_metrics:
-                    for k in ("mean", "unsupported_share"):
-                        col = f"{metric}_{k}"
-                        item[col] = round(statistics.mean(statistics.mean(x[col] for x in rs if x["arxiv_id"] == a)
-                                                          for a in {x["arxiv_id"] for x in rs}), 4)
+                for col in [k for k in rs[0] if k.endswith(("_mean", "_unsupported_share"))]:
+                    item[col] = round(statistics.mean(statistics.mean(x[col] for x in rs if x["arxiv_id"] == a)
+                                                      for a in {x["arxiv_id"] for x in rs}), 4)
                 summary_rows.append(item)
             write_csv(os.path.join(out_dir, "json_summary.csv"), summary_rows)
+
+    if paper_calib and not args.cache_only:
+        write_csv(os.path.join(out_dir, "calibration_paper.csv"), paper_calib)
 
     # Check: same answers as BERTScore's answers.csv, when it exists (text and abstention flag).
     bs = os.path.join(args.runs_dir, "bertscore", "answers.csv")

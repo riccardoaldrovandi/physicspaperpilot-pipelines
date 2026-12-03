@@ -13,7 +13,7 @@
 # repository root, after evaluation/cluster/setup_semantic.sh, with SBATCH_ACCOUNT set:
 #   sbatch --export=ALL,METRIC=summac_json,RUNS_DIR=runs/benchmark_v031 evaluation/cluster/run_semantic.sbatch
 # METRIC: summac_paper | align_json | summac_json | align_paper. OUT_DIR (default <RUNS_DIR>/semantic)
-# receives cache_<METRIC>.jsonl; a resubmitted job resumes from it. Copy the caches next to the
+# receives cache_<METRIC>.jsonl (cache_<METRIC>_entcon.jsonl for SummaC); a resubmitted job resumes from it. Copy the caches next to the
 # others on the PC and run semantic_metrics.py there with every metric: the tables come from the caches.
 cd "$SLURM_SUBMIT_DIR"
 METRIC="${METRIC:?set METRIC=summac_paper|align_json|summac_json|align_paper}"
@@ -29,4 +29,4 @@ nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
 echo "[~] $(date +%H:%M) $METRIC on $RUNS_DIR -> $OUT_DIR"
 "${SEMANTIC_VENV:-$WORK_DIR/venv_semantic}/bin/python" evaluation/semantic_metrics.py --runs-dir "$RUNS_DIR" \
     --out-dir "$OUT_DIR" --metrics "$METRIC" --batch-size "${BATCH_SIZE:-32}" --cache-only
-echo "[+] $(date +%H:%M) done: $(wc -l < "$OUT_DIR/cache_$METRIC.jsonl") cached values in $OUT_DIR/cache_$METRIC.jsonl"
+echo "[+] $(date +%H:%M) done:"; wc -l "$OUT_DIR"/cache_"$METRIC"*.jsonl
