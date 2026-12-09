@@ -9,7 +9,8 @@ import subprocess
 import sys
 
 CONDITION = {"A": "A_direct_pdf", "B2": "B_json_same_model", "C": "C_fixed_reader_json"}
-MODELS = {"qwen38": "Qwen3.8-27B", "gemma4": "Gemma 4 31B", "nemotron35": "Nemotron 3.5", "mistral35": "Mistral Medium 3.5"}
+MODELS = {"qwen38": "Qwen3.8-27B", "gemma4": "Gemma 4 31B", "nemotron35": "Nemotron 3.5", "mistral35": "Mistral Medium 3.5",
+          "llama4scout": "Llama 4 Scout", "mimo26flash": "MiMo V2.6 Flash"}
 CONFIGS = ["nothink", "think"]
 NAME_AB = re.compile(r"^(?P<model>[a-z0-9]+)_(?P<config>think|nothink)_s(?P<seed>\d+)_(?P<cond>A|B2)$")
 NAME_C = re.compile(r"^C_(?P<model>[a-z0-9]+)_(?P<config>think|nothink)_from_(?P<summ>[a-z0-9]+)_s(?P<seed>\d+)$")
@@ -42,6 +43,28 @@ def num(value):
         return None if math.isnan(v) else v
     except (TypeError, ValueError):
         return None
+
+
+def pooled_references(paths):
+    """Common ceiling and floor of the normalized scale, from the calibration files of several runs
+    (calibration.csv, calibration_paper.csv): {(metric, subset): (ceiling, floor)}, each the mean of
+    the runs weighted by their number of items, so that every model is read on the same scale.
+    Paper/JSON rows give only the floor (their ceiling is the theoretical one, see the scripts)."""
+    acc = {}
+    for path in paths:
+        for r in read_csv(path):
+            floor_col = next((c for c in ("answers_vs_other_paper_gold", "answers_vs_other_paper", "passages_vs_other_paper")
+                              if num(r.get(c)) is not None), None)
+            n_floor = num(r.get("n_mismatched")) or num(r.get("n_other_paper")) or 0
+            ceil = num(r.get("gold_vs_itself"))
+            a = acc.setdefault((r["metric"], r["subset"]), [0.0, 0.0, 0.0, 0.0])
+            if ceil is not None and num(r.get("n_gold")):
+                a[0] += ceil * num(r["n_gold"])
+                a[1] += num(r["n_gold"])
+            if floor_col and n_floor:
+                a[2] += num(r[floor_col]) * n_floor
+                a[3] += n_floor
+    return {k: (a[0] / a[1] if a[1] else None, a[2] / a[3] if a[3] else None) for k, a in acc.items()}
 
 
 def describe(path):

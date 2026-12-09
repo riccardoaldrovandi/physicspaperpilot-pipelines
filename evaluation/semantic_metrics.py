@@ -40,9 +40,23 @@ Models load only when something is not cached yet, so a run with every metric is
 exist. --cache-only fills the caches and writes no table: on a cluster, one job per heavy metric
 (summac_paper, align_json, summac_json), then one run with every metric where the caches are.
 
+Normalized scale (<column>_n, next to the raw value): (x - floor) / (ceiling - floor), by question
+type. Gold metrics: ceiling = the gold against itself, floor = an answer against another paper's gold;
+key-point coverage (kpc_cov, kpc): ceiling = the theoretical 1, since the gold does not cover all of
+its own key points. Paper/JSON metrics: ceiling = the theoretical best (1),
+since the gold against its own paper is not a ceiling (answers copy the paper more closely than the
+gold: values above 1); floor = an answer, or a B1 passage, against another paper. So 1 = as good as
+it gets, 0 = as an unrelated text. Contradictions (kpc_contra, summac_paper_con,
+summac_json_con) stay raw P(contradiction), lower is better: an unrelated text is neutral while a
+wrong answer on the same topic contradicts, so another paper is no floor. Not clipped (below 0:
+worse than an unrelated text). Affine per metric and type, so rankings, correlations and CI
+signs do not change. JSON passages: <column>_n_mean. A type whose ceiling is not better than its
+floor gets no normalized value (check h). --references: the calibration files of every run, pooled
+(weighted by their number of items), so that all models share one ceiling and one floor; the values
+used are in references.csv.
 Outputs in <runs-dir>/semantic/: answers.csv (one row per answer), summary.csv, paired_deltas.csv
-(B/C - A, same reader and config, 95% bootstrap CI over papers), calibration.csv (per metric: gold
-against itself, answers, answers against the gold of another paper), calibration_paper.csv,
+(B/C - A, same reader and config, 95% bootstrap CI over papers), calibration.csv (per metric and
+question type: gold against itself, answers, answers against the gold of another paper), calibration_paper.csv,
 json_faithfulness.csv and json_summary.csv, verification.txt; cache_<metric>.jsonl makes reruns fast.
 Runs in its own environment (AlignScore pins old libraries; see requirements-semantic.txt):
   USE_TF=0 ~/miniconda3/envs/ppp_metrics/bin/python evaluation/semantic_metrics.py --runs-dir runs/pdf
@@ -60,7 +74,7 @@ from collections import defaultdict
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from bertscore_analysis import QTYPES, bootstrap, comparisons, groups, is_abstention, label, normalize_text, paper_macro, per_question  # noqa: E402
-from common import describe, model_order, read_csv, write_csv  # noqa: E402
+from common import describe, model_order, pooled_references, read_csv, write_csv  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GOLD_METRICS = ["bleurt", "sbert", "simcse", "scibert", "bartscore", "align_gold", "summac_gold", "kpc", "idf_bertscore"]
@@ -74,6 +88,12 @@ COLUMNS = {"bleurt": ["bleurt"], "sbert": ["sbert"], "simcse": ["simcse"],
            "align_paper": ["align_paper"], "summac_paper": ["summac_paper_ent", "summac_paper_con", "summac_paper_zs"],
            "align_json": ["align_json"], "summac_json": ["summac_json_ent", "summac_json_con", "summac_json_zs"]}
 LOWER_IS_BETTER = {"kpc_contra", "summac_paper_con", "summac_json_con"}
+# Contradictions stay raw P(contradiction) (0-1, lower is better): an unrelated text is neutral while a wrong
+# answer on the same topic contradicts, so "another paper" is not a floor and no min-max scale is defined.
+RAW_ONLY = LOWER_IS_BETTER
+# Coverage columns: ceiling = the theoretical 1. The gold against itself does not cover all of its own key
+# points, so answers could score above that ceiling.
+FULL_CEILING = {"kpc_cov", "kpc"}
 ALIGN_CKPT = os.environ.get("ALIGNSCORE_CKPT", os.path.expanduser("~/.cache/alignscore/AlignScore-large.ckpt"))
 
 
@@ -442,6 +462,31 @@ def control_rows(metric, kind, own, ceiling, floor, ceil_vals, floor_vals):
     return out
 
 
+def normalizer(metric, ceil, floor):
+    """x -> (x - floor) / (ceil - floor), or None when the ceiling is not better than the floor."""
+    if ceil is None or floor is None or (ceil >= floor if metric in LOWER_IS_BETTER else ceil <= floor):
+        return None
+    return lambda x: (x - floor) / (ceil - floor)
+
+
+def add_normalized(rows, col, refs, checks, where, used):
+    """rows[i][col + "_n"] from refs = {question type: (ceiling, floor)}; one check line per type,
+    one row of references.csv (used) per type."""
+    for t, (c, f) in sorted(refs.items()):
+        if col in RAW_ONLY:
+            used.append({"metric": col, "subset": t, "ceiling": "", "floor": "", "normalized": 0})
+            checks.append(f"(h) {col} {where}, {t}: raw P(contradiction), not normalized")
+            continue
+        fn = normalizer(col, c, f)
+        used.append({"metric": col, "subset": t, "ceiling": c if c is None else round(c, 4),
+                     "floor": f if f is None else round(f, 4), "normalized": int(bool(fn))})
+        checks.append(f"(h) {col} {where}, {t}: ceiling {c if c is None else round(c, 4)} vs floor {f if f is None else round(f, 4)} -> "
+                      f"{'OK' if fn else 'WARN (ceiling not better than floor: not normalized)'}")
+        for r in rows:
+            if r["question_type"] == t and r.get(col) is not None:
+                r[col + "_n"] = fn(r[col]) if fn else None
+
+
 # ---------------------------------------------------------------- analysis
 def summarise(rows, cols, n_boot, seed):
     q_paper = {r["question_id"]: r["arxiv_id"] for r in rows}
@@ -495,6 +540,8 @@ def main():
     ap.add_argument("--limit", type=int, default=None, help="Only the first N answers (tests)")
     ap.add_argument("--json-limit", type=int, default=None, help="Only the first N B1 JSONs (tests)")
     ap.add_argument("--cache-only", action="store_true", help="Fill the caches of --metrics, write no table")
+    ap.add_argument("--references", nargs="+", default=None,
+                    help="calibration.csv / calibration_paper.csv of every run: common ceiling and floor of the normalized scale")
     args = ap.parse_args()
     out_dir = args.out_dir or os.path.join(args.runs_dir, "semantic")
     os.makedirs(out_dir, exist_ok=True)
@@ -505,12 +552,14 @@ def main():
     print(f"[~] {len(rows)} short/open answers from {args.runs_dir}")
     rng = random.Random(args.seed)
     answered = [r for r in rows if not r["abstained"]]
-    mism = []
+    mism, mism_t = [], []
     for r in rng.sample(answered, min(args.n_mismatched, len(answered))):
         other = [q for q in gold if questions[q]["arxiv_id"] != r["arxiv_id"] and questions[q]["question_type"] == r["question_type"]]
         mism.append((r["answer"], gold[rng.choice(other)]))
+        mism_t.append(r["question_type"])
     golds = sorted({r["question_id"] for r in rows})
     identity = [(gold[q], gold[q]) for q in golds]
+    identity_t = [questions[q]["question_type"] for q in golds]
 
     key = read_csv(os.path.join(args.benchmark_dir, "02_private_answer_key", "answer_key_private.csv"))
     key = [r for r in key if r["question_type"] in QTYPES]
@@ -522,7 +571,13 @@ def main():
         texts = paper_texts(args.pdf_dir, sorted({q["arxiv_id"] for q in questions.values()}))
         return [x for t in texts.values() for x in sent_tokenize(t)]
 
-    calib, checks, cols = [], [], []
+    calib, checks, cols, used = [], [], [], []
+    # Common references (--references): the same ceiling and floor for every run, pooled over the
+    # calibration files given; without them, each run uses its own.
+    common_refs = pooled_references(args.references) if args.references else {}
+    # Paper/JSON metrics: the ceiling is the theoretical best (1, 0 for contradictions). The gold answer
+    # against its own paper is not one: answers copy the paper more closely than the gold does.
+    best = lambda col: 0.0 if col in LOWER_IS_BETTER else 1.0
     for metric in [m for m in args.metrics if m in GOLD_METRICS]:
         print(f"[~] {metric}")
         cache = Cache(os.path.join(out_dir, f"cache_{metric}.jsonl"))
@@ -533,14 +588,25 @@ def main():
         cols += names
         ev_mism, ev_id = extra[:len(mism)], extra[len(mism):]
         for j, c in enumerate(names):
-            ans = [r[c] for r in answered]
-            calib.append({"metric": c, "gold_vs_itself": round(statistics.mean(v[j] for v in ev_id), 4),
-                          "answers_answered": round(statistics.mean(ans), 4),
-                          "answers_vs_other_paper_gold": round(statistics.mean(v[j] for v in ev_mism), 4),
-                          "n_answers": len(ans), "n_mismatched": len(mism)})
+            refs = {}
+            for t in [None] + sorted(set(identity_t)):
+                ans = [r[c] for r in answered if t is None or r["question_type"] == t]
+                ci = [v[j] for v, tt in zip(ev_id, identity_t) if t is None or tt == t]
+                fl = [v[j] for v, tt in zip(ev_mism, mism_t) if t is None or tt == t]
+                calib.append({"metric": c, "subset": t or "all", "gold_vs_itself": round(statistics.mean(ci), 4),
+                              "answers_answered": round(statistics.mean(ans), 4) if ans else "",
+                              "answers_vs_other_paper_gold": round(statistics.mean(fl), 4) if fl else "",
+                              "n_gold": len(ci), "n_answers": len(ans), "n_mismatched": len(fl)})
+                if t is not None:
+                    refs[t] = common_refs.get((c, t), (statistics.mean(ci), statistics.mean(fl) if fl else None))
+                    if c in FULL_CEILING:
+                        refs[t] = (1.0, refs[t][1])
+            add_normalized(rows, c, refs, checks, "vs gold", used)
+        cols += [c if c in RAW_ONLY else c + "_n" for c in names]
         # Check: the gold scores better against itself than a mismatched pair, for every metric.
         ok = all((c["gold_vs_itself"] < c["answers_vs_other_paper_gold"]) if c["metric"] in LOWER_IS_BETTER
-                 else (c["gold_vs_itself"] > c["answers_vs_other_paper_gold"]) for c in calib if c["metric"] in names)
+                 else (c["gold_vs_itself"] > c["answers_vs_other_paper_gold"]) for c in calib
+                 if c["metric"] in names and c["subset"] == "all")
         checks.append(f"(a) {metric}: gold vs itself > answer vs another paper's gold -> {'OK' if ok else 'FAIL'}")
         if metric == "bartscore" and fn.obj is None:
             checks.append("(b) bartscore: every value from the cache, batched-vs-single check not redone")
@@ -565,12 +631,15 @@ def main():
         names = COLUMNS[metric]
         for r, v in zip(rows, vals):
             r.update(dict(zip(names, v)))
-        cols += names
+        cols += names + [c + "_n" for c in names if c not in RAW_ONLY]
         for j, col in enumerate(names):
             own = [(r["question_type"], r[col]) for r in answered]
             rs = control_rows(col, "answers", own, ceiling, floor, [v[j] for v in extra[:len(ceiling)]],
                               [v[j] for v in extra[len(ceiling):]])
             paper_calib += rs
+            blank = lambda v: None if v == "" else v
+            add_normalized(rows, col, {x["subset"]: (best(col), common_refs.get((col, x["subset"]), (None, blank(x["answers_vs_other_paper"])))[1])
+                                       for x in rs if x["subset"] != "all"}, checks, "vs paper", used)
             if j == 0:   # Check, on the main value: the gold is better supported by its paper than an answer by another paper.
                 ok = rs[0]["answers_vs_other_paper"] == "" or rs[0]["gold_vs_paper"] > rs[0]["answers_vs_other_paper"]
                 checks.append(f"(d) {col}: gold vs its paper {rs[0]['gold_vs_paper']} > answer vs another paper "
@@ -618,6 +687,17 @@ def main():
                                   [("json passage", it) for _, it in ceiling], json_floor,
                                   [v[j] for v in extra[:len(ceiling)]], [v[j] for v in extra[len(ceiling):]])
                 paper_calib += rs[1:]   # one subset only: "all" repeats it
+                c_j = best(col)
+                f_j = common_refs.get((col, "json passage"), (None, rs[1]["passages_vs_other_paper"] or None))[1]
+                fn = None if col in RAW_ONLY else normalizer(col, c_j, f_j)
+                used.append({"metric": col, "subset": "json passage", "ceiling": c_j, "floor": f_j if f_j is None else round(f_j, 4),
+                             "normalized": int(bool(fn))})
+                checks.append(f"(h) {col} json passages: raw P(contradiction), not normalized" if col in RAW_ONLY else
+                              f"(h) {col} json passages: ceiling {c_j} vs floor {f_j} -> "
+                              f"{'OK' if fn else 'WARN (ceiling not better than floor: not normalized)'}")
+                for row in per_json.values():
+                    if fn and f"{col}_mean" in row:
+                        row[f"{col}_n_mean"] = round(fn(row[f"{col}_mean"]), 4)
                 if j == 0:
                     ok = rs[0]["passages_vs_other_paper"] == "" or rs[0]["gold_vs_paper"] > rs[0]["passages_vs_other_paper"]
                     checks.append(f"(e) {col}: gold vs its paper {rs[0]['gold_vs_paper']} > passage vs another paper "
@@ -639,6 +719,8 @@ def main():
 
     if paper_calib and not args.cache_only:
         write_csv(os.path.join(out_dir, "calibration_paper.csv"), paper_calib)
+    if used and not args.cache_only:
+        write_csv(os.path.join(out_dir, "references.csv"), used)
 
     # Check: same answers as BERTScore's answers.csv, when it exists (text and abstention flag).
     bs = os.path.join(args.runs_dir, "bertscore", "answers.csv")

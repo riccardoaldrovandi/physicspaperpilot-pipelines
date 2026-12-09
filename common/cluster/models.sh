@@ -1,6 +1,7 @@
 # The models of the benchmark: vLLM server settings and pipeline sampling, the same for both
 # pipelines. Sourced from the repository root, with MODEL set
-# (qwen38 | gemma4 | nemotron35 | mistral35 | llama4scout | deepseekv4fv | mimo26flash):
+# (qwen38 | gemma4 | nemotron35 | mistral35 | llama4scout | deepseekv4fv | mimo26flash), or one of the
+# checkers of the evaluation (minicheck7b | prometheus7b: 1 GPU, 32k context):
 #   source common/cluster/models.sh || exit 1
 #   model_start                 # vLLM server on the job's GPUs, 128k context (installs the stop trap)
 #   model_env think|nothink     # environment read by common/llm_client.py
@@ -20,6 +21,8 @@ MISTRAL35_EAGLE_DIR="${MISTRAL35_EAGLE_DIR:-$MODELS_DIR/mistral-medium-3.5-128b-
 LLAMA4SCOUT_MODEL_DIR="${LLAMA4SCOUT_MODEL_DIR:-$MODELS_DIR/llama-4-scout-17b-16e-fp8}"
 DEEPSEEKV4FV_MODEL_DIR="${DEEPSEEKV4FV_MODEL_DIR:-$MODELS_DIR/deepseek-v4-flash-vision}"
 MIMO26FLASH_MODEL_DIR="${MIMO26FLASH_MODEL_DIR:-$MODELS_DIR/mimo-v2.6-flash-rl}"
+MINICHECK7B_MODEL_DIR="${MINICHECK7B_MODEL_DIR:-$MODELS_DIR/bespoke-minicheck-7b}"
+PROMETHEUS7B_MODEL_DIR="${PROMETHEUS7B_MODEL_DIR:-$MODELS_DIR/prometheus-7b-v2.0}"
 MAX_CONTEXT=131072
 
 # Guided JSON (xgrammar) allows unlimited whitespace: Gemma 4 sometimes filled its whole budget with
@@ -35,7 +38,11 @@ case "$MODEL" in
     llama4scout) MODEL_DIR="$LLAMA4SCOUT_MODEL_DIR"; RUNTIME=vllm032 ;;
     deepseekv4fv) MODEL_DIR="$DEEPSEEKV4FV_MODEL_DIR"; RUNTIME=vllm032 ;;
     mimo26flash) MODEL_DIR="$MIMO26FLASH_MODEL_DIR"; RUNTIME=vllm032 ;;
-    *) echo "[!] Unknown MODEL '$MODEL' (qwen38 | gemma4 | nemotron35 | mistral35 | llama4scout | deepseekv4fv | mimo26flash)"; return 1 ;;
+    # Checkers (evaluation): 32k context, one GPU. CHECKER_RUNTIME picks the vLLM (MiniCheck's InternLM2
+    # code is remote code written for transformers 4: the other runtime is the fallback).
+    minicheck7b)  MODEL_DIR="$MINICHECK7B_MODEL_DIR";  RUNTIME="${CHECKER_RUNTIME:-vllm019}"; MODEL_MAX_LEN=32768; MIN_GPUS=1 ;;
+    prometheus7b) MODEL_DIR="$PROMETHEUS7B_MODEL_DIR"; RUNTIME="${CHECKER_RUNTIME:-vllm019}"; MODEL_MAX_LEN=32768; MIN_GPUS=1 ;;
+    *) echo "[!] Unknown MODEL '$MODEL' (qwen38 | gemma4 | nemotron35 | mistral35 | llama4scout | deepseekv4fv | mimo26flash | minicheck7b | prometheus7b)"; return 1 ;;
 esac
 
 # The `vllm serve` flags of each model (the model directory is also the served model name).
@@ -75,6 +82,12 @@ server_args() {
         mimo26flash) echo "--trust-remote-code --tensor-parallel-size 4 --gpu-memory-utilization ${GPU_MEM_UTIL:-0.85}
                            --max-num-seqs ${MAX_NUM_SEQS:-32} --reasoning-parser mimo
                            --limit-mm-per-prompt $mm_image ${MIMO26FLASH_EXTRA_ARGS:-}" ;;
+        # Bespoke-MiniCheck-7B (InternLM2.5-7B, custom code, CC BY-NC 4.0): text only, BF16, one GPU.
+        minicheck7b) echo "--trust-remote-code --dtype bfloat16 --gpu-memory-utilization ${GPU_MEM_UTIL:-0.85}
+                           --max-num-seqs ${MAX_NUM_SEQS:-64} ${MINICHECK7B_EXTRA_ARGS:-}" ;;
+        # Prometheus 2 7B (Mistral-7B-Instruct-v0.2, Apache 2.0): text only, BF16, one GPU.
+        prometheus7b) echo "--dtype bfloat16 --gpu-memory-utilization ${GPU_MEM_UTIL:-0.85}
+                            --max-num-seqs ${MAX_NUM_SEQS:-64} ${PROMETHEUS7B_EXTRA_ARGS:-}" ;;
     esac
 }
 
@@ -93,7 +106,7 @@ model_start() {
     echo "[~] Starting $MODEL ($MODEL_DIR), port $PORT, log $SERVER_LOG"
     # setsid: own process group, so stop_server also kills the tensor-parallel workers.
     # $args is split on purpose (one flag per word; the JSON values contain no spaces).
-    setsid "${RUN[@]}" vllm serve "$MODEL_DIR" --max-model-len "$MAX_CONTEXT" --port "$PORT" $args > "$SERVER_LOG" 2>&1 &
+    setsid "${RUN[@]}" vllm serve "$MODEL_DIR" --max-model-len "${MODEL_MAX_LEN:-$MAX_CONTEXT}" --port "$PORT" $args > "$SERVER_LOG" 2>&1 &
     SERVER_PID=$!
     trap stop_server EXIT
     # 130 GB of FP8 weights load much slower than the 50-60 GB of the others.

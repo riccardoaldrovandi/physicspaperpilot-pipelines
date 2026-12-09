@@ -3,7 +3,7 @@
 # resumable, just run it again. Gemma 4 and Llama 4 are gated: accept their license on Hugging Face
 # and `hf auth login` first.
 #   MODEL=qwen38 bash common/cluster/download_model.sh   # qwen38 | gemma4 | nemotron35 | mistral35 | llama4scout
-#                                                         # | deepseekv4fv | mimo26flash
+#                                                         # | deepseekv4fv | mimo26flash | minicheck7b | prometheus7b
 #   MODEL=mistral35 MISTRAL35_EAGLE=1 bash ...           # also the EAGLE draft model (for Mistral think)
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -30,11 +30,17 @@ case "$MODEL" in
                   INDEX=model.safetensors.index.json ;;
     mimo26flash) "$HF_BIN" download XiaomiMiMo/MiMo-V2.6-Flash-RL --local-dir "$MODEL_DIR"
                  INDEX=model.safetensors.index.json ;;
+    minicheck7b) "$HF_BIN" download bespokelabs/Bespoke-MiniCheck-7B --local-dir "$MODEL_DIR"
+                 INDEX=model.safetensors.index.json ;;
+    prometheus7b) "$HF_BIN" download prometheus-eval/prometheus-7b-v2.0 --local-dir "$MODEL_DIR"
+                  INDEX=model.safetensors.index.json ;;
 esac
 # Every shard of the index must be on disk, otherwise vLLM fails late, on the compute node.
 python3 - "$MODEL_DIR" "$INDEX" <<'PY'
 import json, os, sys
 d, index = sys.argv[1], sys.argv[2]
+if not os.path.exists(os.path.join(d, index)) and os.path.exists(os.path.join(d, "model.safetensors")):
+    sys.exit(print("[+] single-file checkpoint (model.safetensors) present"))   # small models: no index
 shards = sorted(set(json.load(open(os.path.join(d, index)))["weight_map"].values()))
 missing = [s for s in shards if not os.path.exists(os.path.join(d, s))]
 print(f"[{'!' if missing else '+'}] {len(shards) - len(missing)}/{len(shards)} shards present")

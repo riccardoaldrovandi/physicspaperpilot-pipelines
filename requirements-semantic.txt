@@ -21,6 +21,7 @@ jsonlines
 tqdm
 scikit-learn
 datasets<3
+pyarrow<18   # pyarrow 18+ needs NumPy 2; AlignScore keeps NumPy 1
 scipy
 openpyxl
 pymupdf==1.28.2

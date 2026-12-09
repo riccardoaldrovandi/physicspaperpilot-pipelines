@@ -13,8 +13,13 @@ r"""BERTScore of the answers, with the corrections needed to read it (short and 
    gold uses ($\gamma$ -> γ, $e^+$ -> e⁺) and Markdown into plain text, on both sides; same encoder,
    layer and baseline. Answers without LaTeX or Markdown keep their score (check f). --no-normalized
    skips it. Needs pylatexenc.
+7. Domain scale (<column>_n, --no-domain-scale skips it): (x - floor) / (ceiling - floor) by question
+   type, as semantic_metrics.py: ceiling = the gold against itself, floor = --n-mismatched answered
+   answers against the gold of another paper (same type), same encoder, raw or normalized texts as the
+   column. The baseline of step 2 comes from random English sentences; this floor from the benchmark.
+   --references (calibration.csv of every run): one ceiling and floor pooled over the runs, for all models.
 Outputs in <runs-dir>/bertscore/: answers.csv, summary.csv, paired_deltas.csv, retention_rescaled.csv,
-abstention.csv, encoder_agreement.csv, verification.txt. Needs bert-score and a GPU for speed:
+abstention.csv, encoder_agreement.csv, calibration.csv (domain scale), verification.txt. Needs bert-score and a GPU for speed:
   USE_TF=0 HF_HUB_OFFLINE=1 python evaluation/bertscore_analysis.py --runs-dir runs/pdf
 """
 import argparse
@@ -28,12 +33,13 @@ import sys
 from collections import defaultdict
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import CONDITION, MODELS, describe, model_order, num, read_csv, score, write_csv  # noqa: E402
+from common import CONDITION, MODELS, describe, model_order, num, pooled_references, read_csv, score, write_csv  # noqa: E402
 
 ENCODERS = {"roberta-large": "roberta", "microsoft/deberta-xlarge-mnli": "deberta"}
 MARKER_B = "NOT RECOVERABLE FROM STRUCTURED SUMMARY"
 MARKER_A = "not specified in the paper"
 QTYPES = {"short_answer": "short", "open_ended": "open"}
+SCALES = {"": "raw", "_rs": "rescaled", "_n": "domain"}   # column suffix -> scale
 
 
 def is_abstention(text):
@@ -99,6 +105,48 @@ def add_normalized(rows, refs_of, encoders, base, batch_size=8):
                 rows[i][f"{tag}_{m}_rs"] = rescale(v, b[m])
         _free_gpu()
     return [ENCODERS.get(e, e) + "_norm" for e in encoders]
+
+
+def add_domain_scale(rows, gold, qtype, arxiv, tags, encoders, n, seed, batch_size=8, common_refs=None):
+    """<column>_n for every BERTScore column; returns the calibration rows (ceiling, floor by type).
+    common_refs: {(column, type): (ceiling, floor)} pooled over runs (--references), used instead of this run's."""
+    from bert_score import BERTScorer
+    rng = random.Random(seed)
+    answered = [r for r in rows if not r["abstained"]]
+    mism = []
+    for r in rng.sample(answered, min(n, len(answered))):
+        other = sorted(q for q in gold if arxiv[q] != r["arxiv_id"] and qtype[q] == r["question_type"])
+        mism.append((r["question_type"], r["answer"] or ".", gold[rng.choice(other)]))
+    golds = sorted({r["question_id"] for r in rows})
+    calib = []
+    for enc in encoders:
+        scorer, base_tag = BERTScorer(model_type=enc, lang="en", batch_size=batch_size), ENCODERS.get(enc, enc)
+        for tag in [t for t in tags if t in (base_tag, base_tag + "_norm")]:
+            prep = normalize_text if tag.endswith("_norm") else (lambda x: x)
+            print(f"[~] {tag}: domain scale, {len(golds)} gold answers against themselves, {len(mism)} against another paper's gold")
+            ident = scorer.score([prep(gold[q]) or "." for q in golds], [prep(gold[q]) for q in golds], batch_size=batch_size)
+            floor = scorer.score([prep(c) or "." for _, c, _ in mism], [prep(g) for _, _, g in mism], batch_size=batch_size)
+            for j, m in enumerate("PRF"):
+                for t in sorted(QTYPES):
+                    ce = statistics.mean(float(v) for v, q in zip(ident[j], golds) if qtype[q] == t)
+                    fl = [float(v) for v, (tt, _, _) in zip(floor[j], mism) if tt == t]
+                    fl = statistics.mean(fl) if fl else None
+                    col = f"{tag}_{m}"
+                    c_use, f_use = (common_refs or {}).get((col, t), (ce, fl))
+                    ok = f_use is not None and c_use is not None and c_use > f_use
+                    calib.append({"metric": col, "subset": t, "gold_vs_itself": round(ce, 4),
+                                  "answers_answered": round(statistics.mean(r[col] for r in answered if r["question_type"] == t), 4),
+                                  "answers_vs_other_paper_gold": round(fl, 4) if fl is not None else "",
+                                  "n_gold": sum(qtype[q] == t for q in golds),
+                                  "n_mismatched": sum(tt == t for tt, _, _ in mism), "normalized": int(ok),
+                                  "ceiling_used": round(c_use, 4) if c_use is not None else "",
+                                  "floor_used": round(f_use, 4) if f_use is not None else ""})
+                    for r in rows:
+                        if ok and r["question_type"] == t:
+                            r[col + "_n"] = (r[col] - f_use) / (c_use - f_use)
+        del scorer
+        _free_gpu()
+    return calib
 
 
 def _free_gpu():
@@ -247,8 +295,10 @@ def analyse(rows, base, encoders, n_boot, seed, tags=None):
         item["abstention_percent"] = round(100 * paper_macro(ab, q_paper)[0], 2)
         for t in tags:
             for m in ("P", "R", "F"):
-                for suffix in ("", "_rs"):
+                for suffix in SCALES:
                     vk = f"{t}_{m}{suffix}"
+                    if vk not in rs[0]:
+                        continue
                     item[vk + "_all"] = round(100 * paper_macro(per_question(rs, vk, False), q_paper)[0], 2)
                     pq = per_question(rs, vk, True)
                     item[vk + "_answered"] = round(100 * paper_macro(pq, q_paper)[0], 2) if pq else ""
@@ -275,8 +325,10 @@ def analyse(rows, base, encoders, n_boot, seed, tags=None):
         for t in tags:
             for m in ("P", "R", "F"):
                 for scope in ("answered", "all"):
-                    for suffix in ("", "_rs"):
+                    for suffix in SCALES:
                         vk = f"{t}_{m}{suffix}"
+                        if vk not in g[jkey][0]:
+                            continue
                         jq = per_question(g[jkey], vk, scope == "answered")
                         aq = per_question(g[akey], vk, scope == "answered")
                         qs = sorted(set(jq) & set(aq))
@@ -287,12 +339,12 @@ def analyse(rows, base, encoders, n_boot, seed, tags=None):
                         lo, hi, _ = bootstrap(bp, dstat, n_boot, seed)
                         jm = statistics.mean(statistics.mean(j for j, _ in x) for x in bp.values())
                         am = statistics.mean(statistics.mean(a for _, a in x) for x in bp.values())
-                        paired.append({**common, "encoder": t, "metric": m, "scale": "rescaled" if suffix else "raw",
+                        paired.append({**common, "encoder": t, "metric": m, "scale": SCALES[suffix],
                                        "scope": scope, "n_questions": len(qs), "n_papers": len(bp),
                                        "json_mean": round(100 * jm, 2), "pdf_mean": round(100 * am, 2),
                                        "delta": round(100 * dstat(list(bp.values())), 2),
                                        "ci_low": round(100 * lo, 2), "ci_high": round(100 * hi, 2)})
-                        if suffix and scope == "answered":
+                        if suffix and scope == "answered":   # rescaled and domain scale
                             def rstat(s):
                                 a = statistics.mean(statistics.mean(a for _, a in x) for x in s)
                                 j = statistics.mean(statistics.mean(j for j, _ in x) for x in s)
@@ -300,7 +352,7 @@ def analyse(rows, base, encoders, n_boot, seed, tags=None):
                             alo, ahi, _ = bootstrap(bp, lambda s: statistics.mean(statistics.mean(a for _, a in x) for x in s),
                                                     n_boot, seed)
                             rlo, rhi, nv = bootstrap(bp, rstat, n_boot, seed)
-                            retention.append({**common, "encoder": t, "metric": m, "n_questions": len(qs), "n_papers": len(bp),
+                            retention.append({**common, "encoder": t, "metric": m, "scale": SCALES[suffix], "n_questions": len(qs), "n_papers": len(bp),
                                               "pdf_mean_rs": round(100 * am, 2), "json_mean_rs": round(100 * jm, 2),
                                               "retention_percent": round(100 * jm / am, 1) if am > 0 else "",
                                               "ci_low": round(100 * rlo, 1) if rlo is not None else "",
@@ -417,6 +469,10 @@ def main():
     ap.add_argument("--verify-sample", type=int, default=100)
     ap.add_argument("--no-normalized", action="store_true", help="Skip the BERTScore of the normalized texts")
     ap.add_argument("--batch-size", type=int, default=8, help="BERTScore batch of the normalized texts (lower it on a small GPU)")
+    ap.add_argument("--no-domain-scale", action="store_true", help="Skip the domain scale (<column>_n, step 7)")
+    ap.add_argument("--n-mismatched", type=int, default=300, help="Answer / other-paper gold pairs: floor of the domain scale")
+    ap.add_argument("--references", nargs="+", default=None,
+                    help="calibration.csv of every run: one common ceiling and floor of the domain scale (pooled)")
     args = ap.parse_args()
     out_dir = args.out_dir or os.path.join(args.runs_dir, "bertscore")
     os.makedirs(out_dir, exist_ok=True)
@@ -433,6 +489,14 @@ def main():
             refs = []
         refs_of[r["question_id"]] = refs or [r["gold_answer"]]
     norm_tags = [] if args.no_normalized else add_normalized(rows, refs_of, args.encoders, base, args.batch_size)
+    calib = []
+    if not args.no_domain_scale:
+        qtype = {r["question_id"]: r["question_type"] for r in key if r["question_type"] in QTYPES}
+        arxiv = {r["question_id"]: r["arxiv_id"] for r in key}
+        calib = add_domain_scale(rows, {q: gold[q] for q in qtype}, qtype, arxiv, tags + norm_tags, args.encoders,
+                                 args.n_mismatched, args.seed, args.batch_size,
+                                 pooled_references(args.references) if args.references else None)
+        write_csv(os.path.join(out_dir, "calibration.csv"), calib)
     write_csv(os.path.join(out_dir, "answers.csv"), [{k: (round(v, 6) if isinstance(v, float) else v) for k, v in r.items()} for r in rows])
     summary, paired, retention, abst = analyse(rows, base, args.encoders, args.n_boot, args.seed, tags + norm_tags)
     write_csv(os.path.join(out_dir, "summary.csv"), summary)
@@ -452,6 +516,12 @@ def main():
         write_csv(os.path.join(out_dir, "encoder_agreement.csv"), agree)
 
     ok, lines = verify(rows, base, args.runs_dir, args.encoders, paired, gold, args.verify_sample, args.seed)
+    if calib:
+        # (h) domain scale: the gold scores ~1 against itself and above the other-paper floor, every column and type.
+        bad = [f"{c['metric']} {c['subset']}" for c in calib if not c["normalized"] or abs(c["gold_vs_itself"] - 1) > 1e-3]
+        ok &= not bad
+        lines.append(f"(h) domain scale: {len(calib)} column x type pairs, ceiling ~1 and above the floor -> "
+                     f"{'OK' if not bad else 'FAIL: ' + ', '.join(bad)}")
     if norm_tags:
         # (f) where normalization changes neither text, the normalized score equals the original one.
         same = [r for r in rows if normalize_text(r["answer"]) == r["answer"].strip()

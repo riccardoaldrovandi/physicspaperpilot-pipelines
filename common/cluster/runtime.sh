@@ -52,7 +52,7 @@ cuda_check() {
 import torch
 n = torch.cuda.device_count()
 print(f'[~] torch {torch.__version__} CUDA {torch.version.cuda}, visible GPUs: {n}')
-assert n >= 2, 'need at least 2 GPUs'
+assert n >= ${MIN_GPUS:-2}, 'need at least ${MIN_GPUS:-2} GPUs'
 for i in range(n): torch.ones(1, device=f'cuda:{i}')
 print('[+] CUDA works on all GPUs')
 " || { echo "[!] CUDA check failed: nothing else was started."; return 1; }
